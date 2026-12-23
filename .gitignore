@@ -1,0 +1,19 @@
+# Environment variables - NEVER commit this!
+.env
+.env.local
+.env.*.local
+
+# Dependencies
+node_modules/
+
+# Local uploaded files & avatars
+storage/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
