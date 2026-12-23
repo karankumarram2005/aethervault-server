@@ -2,6 +2,7 @@ import { createWriteStream } from "fs";
 import { mkdir, readFile, rm, stat } from "fs/promises";
 import path from "path";
 import { PassThrough } from "stream";
+import mongoose from "mongoose";
 import mime from "mime-types";
 import {
   S3Client,
@@ -44,13 +45,43 @@ function getS3Client() {
   return { client: cachedS3Client, bucket: cfg.bucket };
 }
 
+function getStorageMode() {
+  const explicit = process.env.STORAGE_DRIVER?.toLowerCase();
+  if (explicit === "r2" && getR2Config()) return "r2";
+  if (explicit === "gridfs") return "gridfs";
+  if (explicit === "local") return "local";
+
+  if (getR2Config()) return "r2";
+  if (process.env.NODE_ENV === "production") return "gridfs";
+  return "local";
+}
+
+function getGridFSBucket() {
+  if (!mongoose.connection?.db) {
+    throw new Error("Database connection is not ready for GridFS.");
+  }
+  return new mongoose.mongo.GridFSBucket(mongoose.connection.db, {
+    bucketName: "vaultStorage",
+  });
+}
+
+async function findGridFSFile(bucket, key) {
+  const docs = await bucket
+    .find({ filename: key })
+    .sort({ uploadDate: -1 })
+    .limit(1)
+    .toArray();
+  return docs[0] || null;
+}
+
 export function isCloudStorageEnabled() {
-  return Boolean(getR2Config());
+  const mode = getStorageMode();
+  return mode === "r2" || mode === "gridfs";
 }
 
 /**
- * Stream an incoming readable stream to Cloudflare R2 (if configured)
- * or local ./storage/ directory, optionally enforcing maxBytes.
+ * Stream an incoming readable stream to Cloudflare R2, MongoDB GridFS
+ * (zero-cost permanent cloud default in production), or local ./storage/.
  */
 export async function saveStreamToStorage(
   key,
@@ -59,10 +90,10 @@ export async function saveStreamToStorage(
 ) {
   const resolvedType =
     contentType || mime.lookup(key) || "application/octet-stream";
-  const r2 = getS3Client();
+  const mode = getStorageMode();
   const targetPath = path.join(LOCAL_STORAGE_ROOT, key);
 
-  if (!r2) {
+  if (mode === "local") {
     await mkdir(path.dirname(targetPath), { recursive: true });
   }
 
@@ -95,7 +126,8 @@ export async function saveStreamToStorage(
     if (!passThrough.destroyed) passThrough.destroy(err);
   });
 
-  if (r2) {
+  if (mode === "r2") {
+    const r2 = getS3Client();
     const uploader = new Upload({
       client: r2.client,
       params: {
@@ -106,6 +138,29 @@ export async function saveStreamToStorage(
       },
     });
     await uploader.done();
+    return { size: totalBytes };
+  }
+
+  if (mode === "gridfs") {
+    const bucket = getGridFSBucket();
+    // Replace any stale file with the same key
+    const existing = await bucket.find({ filename: key }).toArray();
+    for (const doc of existing) {
+      await bucket.delete(doc._id).catch(() => {});
+    }
+
+    await new Promise((resolve, reject) => {
+      const uploadStream = bucket.openUploadStream(key, {
+        metadata: { contentType: resolvedType },
+      });
+      passThrough.pipe(uploadStream);
+      passThrough.on("error", (err) => {
+        uploadStream.destroy(err);
+        reject(err);
+      });
+      uploadStream.on("error", reject);
+      uploadStream.on("finish", resolve);
+    });
     return { size: totalBytes };
   }
 
@@ -131,14 +186,36 @@ export async function saveStreamToStorage(
  * Read a stored file into a Buffer along with its byte size.
  */
 export async function getStorageBuffer(key) {
-  const r2 = getS3Client();
-  if (r2) {
+  const mode = getStorageMode();
+
+  if (mode === "r2") {
+    const r2 = getS3Client();
     const response = await r2.client.send(
       new GetObjectCommand({ Bucket: r2.bucket, Key: key })
     );
     const bytes = await response.Body.transformToByteArray();
     const buffer = Buffer.from(bytes);
     return { buffer, size: response.ContentLength ?? buffer.length };
+  }
+
+  if (mode === "gridfs") {
+    const bucket = getGridFSBucket();
+    const doc = await findGridFSFile(bucket, key);
+    if (!doc) {
+      const err = new Error("File not found in storage");
+      err.status = 404;
+      throw err;
+    }
+
+    const chunks = [];
+    await new Promise((resolve, reject) => {
+      const stream = bucket.openDownloadStream(doc._id);
+      stream.on("data", (chunk) => chunks.push(chunk));
+      stream.on("error", reject);
+      stream.on("end", resolve);
+    });
+    const buffer = Buffer.concat(chunks);
+    return { buffer, size: doc.length ?? buffer.length };
   }
 
   const filePath = path.join(LOCAL_STORAGE_ROOT, key);
@@ -154,12 +231,18 @@ export async function getStorageBuffer(key) {
  */
 export async function getStorageFileSize(key) {
   try {
-    const r2 = getS3Client();
-    if (r2) {
+    const mode = getStorageMode();
+    if (mode === "r2") {
+      const r2 = getS3Client();
       const head = await r2.client.send(
         new HeadObjectCommand({ Bucket: r2.bucket, Key: key })
       );
       return head.ContentLength || 0;
+    }
+    if (mode === "gridfs") {
+      const bucket = getGridFSBucket();
+      const doc = await findGridFSFile(bucket, key);
+      return doc?.length || 0;
     }
     const fileStats = await stat(path.join(LOCAL_STORAGE_ROOT, key));
     return fileStats.size;
@@ -176,8 +259,10 @@ export async function sendStorageObject(
   res,
   { fileName, download = false } = {}
 ) {
-  const r2 = getS3Client();
-  if (r2) {
+  const mode = getStorageMode();
+
+  if (mode === "r2") {
+    const r2 = getS3Client();
     try {
       const obj = await r2.client.send(
         new GetObjectCommand({ Bucket: r2.bucket, Key: key })
@@ -214,6 +299,47 @@ export async function sendStorageObject(
     }
   }
 
+  if (mode === "gridfs") {
+    try {
+      const bucket = getGridFSBucket();
+      const doc = await findGridFSFile(bucket, key);
+      if (!doc) {
+        return res.status(404).json({ error: "File not found!" });
+      }
+
+      const contentType =
+        doc.metadata?.contentType ||
+        mime.lookup(fileName || key) ||
+        "application/octet-stream";
+
+      res.setHeader("Content-Type", contentType);
+      if (doc.length != null) {
+        res.setHeader("Content-Length", doc.length);
+      }
+      if (fileName) {
+        const disposition = download ? "attachment" : "inline";
+        res.setHeader(
+          "Content-Disposition",
+          `${disposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`
+        );
+      }
+
+      const downloadStream = bucket.openDownloadStream(doc._id);
+      downloadStream.on("error", () => {
+        if (!res.headersSent) {
+          res.status(500).json({ error: "Error streaming file." });
+        }
+      });
+      downloadStream.pipe(res);
+      return;
+    } catch {
+      if (!res.headersSent) {
+        res.status(404).json({ error: "File not found!" });
+      }
+      return;
+    }
+  }
+
   const filePath = path.join(LOCAL_STORAGE_ROOT, key);
   if (download && fileName) {
     return res.download(filePath, fileName, (err) => {
@@ -237,14 +363,29 @@ export async function sendStorageObject(
 }
 
 /**
- * Delete a stored object from R2 or local disk.
+ * Delete a stored object from R2, GridFS, or local disk.
  */
 export async function deleteStorageObject(key) {
-  const r2 = getS3Client();
-  if (r2) {
+  const mode = getStorageMode();
+
+  if (mode === "r2") {
+    const r2 = getS3Client();
     await r2.client
       .send(new DeleteObjectCommand({ Bucket: r2.bucket, Key: key }))
       .catch(() => {});
+    return;
+  }
+
+  if (mode === "gridfs") {
+    try {
+      const bucket = getGridFSBucket();
+      const docs = await bucket.find({ filename: key }).toArray();
+      for (const doc of docs) {
+        await bucket.delete(doc._id).catch(() => {});
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
     return;
   }
 
