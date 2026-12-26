@@ -16,12 +16,13 @@ const app = express();
 app.set("trust proxy", 1);
 app.use(cookieParser(process.env.SESSION_SECRET));
 app.use(express.json());
-app.use(
-  cors({
-    origin: process.env.CLIENT_URL,
-    credentials: true,
-  })
-);
+app.use(cors({
+  origin: [
+    "http://localhost:5173",
+    "https://aethervault-client-6jvty94wn-kkr9.vercel.app"
+  ],
+  credentials: true
+}));
 
 app.get("/health", (req, res) => res.status(200).json({ ok: true }));
 
